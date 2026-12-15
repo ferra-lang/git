@@ -8,8 +8,8 @@ default = []
 https = ["dep:tls", "dep:dns"]
 
 [dependencies]
-tls = { path = "../../ferra-lang/packages/tls", optional = true }
-dns = { path = "../../ferra-lang/packages/dns", optional = true }
+tls = { git = "https://github.com/ferra-lang/tls.git", branch = "main", optional = true }
+dns = { git = "https://github.com/ferra-lang/dns.git", branch = "main", optional = true }
 
 [lib]
 
