@@ -1,0 +1,424 @@
+// pack — git packfile reading and writing.
+//
+// Reading: `.idx` v2 lookup plus `.pack` object decode with
+// OFS_DELTA and REF_DELTA resolution, so repositories packed by
+// host git (`git gc`, clones) are readable. Received packfiles
+// (clone/fetch) are exploded into loose objects; we never keep
+// or write `.idx` files.
+//
+// Writing: `pack_build` emits a delta-free packfile (every
+// object stored whole, zlib stored blocks) for push. Larger
+// than host git's packs, but valid.
+
+fn pack_be32(b: &[u8], off: i32) -> i64 {
+    return util_be32(&b[0..b.len()], off);
+}
+
+// Base names (no extension) of packfiles in objects/pack.
+fn pack_names(git_dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let dir = format!("{}/objects/pack", git_dir);
+    match std::fs::read_dir(&dir) {
+        Ok(names) => {
+            let mut i = 0;
+            while i < names.len() {
+                let n = &names[i];
+                if n.len() > 4 && util_substr(n, n.len() - 4, n.len()) == ".idx" {
+                    out.push(util_substr(n, 0, n.len() - 4));
+                }
+                i += 1;
+            }
+        },
+        Err(_) => {},
+    }
+    return out;
+}
+
+// Offset of `oid` in one pack via its .idx v2, or -1.
+fn pack_idx_offset(git_dir: &str, base: &str, oid: &str) -> i64 {
+    let path = format!("{}/objects/pack/{}.idx", git_dir, base);
+    let idx = match std::fs::read_bytes(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            return -1i64;
+        },
+    };
+    if idx.len() < 8 + 256 * 4 {
+        return -1i64;
+    }
+    // Magic \xff 't' 'O' 'c', version 2. (Idx v1 unsupported.)
+    if idx[0] != 255 || idx[1] != 116 || idx[2] != 79 || idx[3] != 99 {
+        return -1i64;
+    }
+    if pack_be32(&idx[0..idx.len()], 4) != 2i64 {
+        return -1i64;
+    }
+    let want = match util_hex_decode(oid) {
+        Ok(b) => b,
+        Err(_) => {
+            return -1i64;
+        },
+    };
+    let first = want[0] as i32;
+    let fan = 8;
+    let mut lo: i64 = 0;
+    if first > 0 {
+        lo = pack_be32(&idx[0..idx.len()], fan + (first - 1) * 4);
+    }
+    let mut hi = pack_be32(&idx[0..idx.len()], fan + first * 4);
+    let count = pack_be32(&idx[0..idx.len()], fan + 255 * 4);
+    let sha_base = fan + 256 * 4;
+    // Binary search the sorted SHA-1 table.
+    while lo < hi {
+        let mid = (lo + hi) / 2i64;
+        let off = sha_base + (mid as i32) * 20;
+        let mut cmp = 0;
+        let mut j = 0;
+        while j < 20 {
+            if idx[off + j] < want[j] {
+                cmp = -1;
+                break;
+            }
+            if idx[off + j] > want[j] {
+                cmp = 1;
+                break;
+            }
+            j += 1;
+        }
+        if cmp == 0 {
+            let crc_base = sha_base + (count as i32) * 20;
+            let off_base = crc_base + (count as i32) * 4;
+            let raw = pack_be32(&idx[0..idx.len()], off_base + (mid as i32) * 4);
+            if raw >= 2147483648i64 {
+                // Large-offset table follows the offset table.
+                let large_base = off_base + (count as i32) * 4;
+                let li = (raw - 2147483648i64) as i32;
+                let hi32 = pack_be32(&idx[0..idx.len()], large_base + li * 8);
+                let lo32 = pack_be32(&idx[0..idx.len()], large_base + li * 8 + 4);
+                return hi32 * 4294967296i64 + lo32;
+            }
+            return raw;
+        }
+        if cmp < 0 {
+            lo = mid + 1i64;
+        } else {
+            hi = mid;
+        }
+    }
+    return -1i64;
+}
+
+pub fn pack_object_exists(git_dir: &str, oid: &str) -> bool {
+    let names = pack_names(git_dir);
+    let mut i = 0;
+    while i < names.len() {
+        if pack_idx_offset(git_dir, &names[i], oid) >= 0i64 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// Apply a git delta (copy/insert instructions) to `base`.
+fn pack_apply_delta(base: &[u8], delta: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0;
+    // Source size varint (7 bits/byte, little-endian groups).
+    let mut src_size: i64 = 0;
+    let mut shift = 0;
+    loop {
+        if pos >= delta.len() {
+            return Err(String::from("corrupt delta: truncated"));
+        }
+        let b = delta[pos] as i64;
+        pos += 1;
+        src_size = src_size | ((b & 127i64) << shift);
+        shift += 7;
+        if b & 128i64 == 0i64 {
+            break;
+        }
+    }
+    if src_size != base.len() as i64 {
+        return Err(String::from("corrupt delta: base size mismatch"));
+    }
+    let mut dst_size: i64 = 0;
+    shift = 0;
+    loop {
+        if pos >= delta.len() {
+            return Err(String::from("corrupt delta: truncated"));
+        }
+        let b = delta[pos] as i64;
+        pos += 1;
+        dst_size = dst_size | ((b & 127i64) << shift);
+        shift += 7;
+        if b & 128i64 == 0i64 {
+            break;
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    while pos < delta.len() {
+        let op = delta[pos] as i32;
+        pos += 1;
+        if op & 128 != 0 {
+            // Copy from base: offset/size bytes present per bits.
+            let mut off: i64 = 0;
+            let mut size: i64 = 0;
+            let mut k = 0;
+            while k < 4 {
+                if op & (1 << k) != 0 {
+                    if pos >= delta.len() {
+                        return Err(String::from("corrupt delta: truncated copy"));
+                    }
+                    off = off | ((delta[pos] as i64) << (k * 8));
+                    pos += 1;
+                }
+                k += 1;
+            }
+            k = 0;
+            while k < 3 {
+                if op & (16 << k) != 0 {
+                    if pos >= delta.len() {
+                        return Err(String::from("corrupt delta: truncated copy"));
+                    }
+                    size = size | ((delta[pos] as i64) << (k * 8));
+                    pos += 1;
+                }
+                k += 1;
+            }
+            if size == 0i64 {
+                size = 65536i64;
+            }
+            if off + size > base.len() as i64 {
+                return Err(String::from("corrupt delta: copy out of range"));
+            }
+            let mut j: i64 = 0;
+            while j < size {
+                out.push(base[(off + j) as i32]);
+                j += 1i64;
+            }
+        } else if op != 0 {
+            if pos + op > delta.len() {
+                return Err(String::from("corrupt delta: truncated insert"));
+            }
+            let mut j = 0;
+            while j < op {
+                out.push(delta[pos + j]);
+                j += 1;
+            }
+            pos += op;
+        } else {
+            return Err(String::from("corrupt delta: zero opcode"));
+        }
+    }
+    if out.len() as i64 != dst_size {
+        return Err(String::from("corrupt delta: result size mismatch"));
+    }
+    return Ok(out);
+}
+
+// Decode the object at `offset` in pack bytes. Returns
+// (kind, data, offset just past this object). OFS_DELTA bases
+// are decoded recursively from the same pack; REF_DELTA bases
+// go through `obj_read` (loose or any pack, including this one
+// when it is on disk). During explode, ref bases that appear
+// earlier in the same pack are already loose, so that path
+// works too.
+fn pack_decode_at(
+    git_dir: &str,
+    pack: &[u8],
+    offset: i32,
+) -> Result<(String, Vec<u8>, i32), String> {
+    if offset < 0 || offset >= pack.len() {
+        return Err(String::from("corrupt pack: offset out of range"));
+    }
+    let mut pos = offset;
+    let b0 = pack[pos] as i64;
+    pos += 1;
+    let kind_code = ((b0 >> 4) & 7i64) as i32;
+    let mut size: i64 = b0 & 15i64;
+    let mut shift = 4;
+    let mut b = b0;
+    while b & 128i64 != 0i64 {
+        if pos >= pack.len() {
+            return Err(String::from("corrupt pack: truncated header"));
+        }
+        b = pack[pos] as i64;
+        pos += 1;
+        size = size | ((b & 127i64) << shift);
+        shift += 7;
+    }
+    let mut base_kind = String::from("");
+    let mut base_data: Vec<u8> = Vec::new();
+    let mut is_delta = false;
+    if kind_code == 6 {
+        // OFS_DELTA: negative offset encoding.
+        if pos >= pack.len() {
+            return Err(String::from("corrupt pack: truncated ofs-delta"));
+        }
+        let mut c = pack[pos] as i64;
+        pos += 1;
+        let mut rel: i64 = c & 127i64;
+        while c & 128i64 != 0i64 {
+            if pos >= pack.len() {
+                return Err(String::from("corrupt pack: truncated ofs-delta"));
+            }
+            c = pack[pos] as i64;
+            pos += 1;
+            rel = ((rel + 1i64) << 7) | (c & 127i64);
+        }
+        let base_off = offset as i64 - rel;
+        if base_off < 12i64 {
+            return Err(String::from("corrupt pack: bad ofs-delta base"));
+        }
+        let (bk, bd, _bn) = pack_decode_at(git_dir, &pack[0..pack.len()], base_off as i32)?;
+        base_kind = bk;
+        base_data = bd;
+        is_delta = true;
+    } else if kind_code == 7 {
+        // REF_DELTA: 20-byte base oid.
+        if pos + 20 > pack.len() {
+            return Err(String::from("corrupt pack: truncated ref-delta"));
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < 20 {
+            raw.push(pack[pos + j]);
+            j += 1;
+        }
+        pos += 20;
+        let base_oid = util_hex_encode(&raw[0..raw.len()]);
+        let base = obj_read(git_dir, &base_oid)?;
+        base_kind = base.kind.clone();
+        base_data = base.data;
+        is_delta = true;
+    } else if kind_code < 1 || kind_code > 4 {
+        return Err(format!("corrupt pack: unknown type {}", kind_code));
+    }
+    let (data, consumed) = zlib_decompress_at(&pack[0..pack.len()], pos)?;
+    let next = pos + consumed;
+    if data.len() as i64 != size {
+        return Err(String::from("corrupt pack: size mismatch"));
+    }
+    if is_delta {
+        let full = pack_apply_delta(&base_data[0..base_data.len()], &data[0..data.len()])?;
+        return Ok((base_kind, full, next));
+    }
+    return Ok((obj_type_name(kind_code), data, next));
+}
+
+pub fn pack_read_object(git_dir: &str, oid: &str) -> Result<ObjData, String> {
+    let names = pack_names(git_dir);
+    let mut i = 0;
+    while i < names.len() {
+        let off = pack_idx_offset(git_dir, &names[i], oid);
+        if off >= 0i64 {
+            let path = format!("{}/objects/pack/{}.pack", git_dir, names[i]);
+            let bytes = std::fs::read_bytes(&path)?;
+            let (dk, dd, _dn) = pack_decode_at(git_dir, &bytes[0..bytes.len()], off as i32)?;
+            return Ok(ObjData { kind: dk, data: dd });
+        }
+        i += 1;
+    }
+    return Err(format!("object {} not found", oid));
+}
+
+// Explode a received packfile into loose objects. Returns the
+// object count. The trailer SHA-1 is verified.
+pub fn pack_explode(git_dir: &str, pack: &[u8]) -> Result<i32, String> {
+    if pack.len() < 12 + 20 {
+        return Err(String::from("corrupt pack: too short"));
+    }
+    if pack[0] != 80 || pack[1] != 65 || pack[2] != 67 || pack[3] != 75 {
+        return Err(String::from("corrupt pack: bad magic"));
+    }
+    let version = pack_be32(&pack[0..pack.len()], 4);
+    if version != 2i64 {
+        return Err(format!("unsupported pack version {}", version));
+    }
+    let count = pack_be32(&pack[0..pack.len()], 8) as i32;
+    // Trailer: SHA-1 of everything before it.
+    let body_len = pack.len() - 20;
+    let mut body: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < body_len {
+        body.push(pack[i]);
+        i += 1;
+    }
+    let digest = sha1_digest(&body[0..body.len()]);
+    let mut j = 0;
+    while j < 20 {
+        if digest[j] != pack[body_len + j] {
+            return Err(String::from("corrupt pack: trailer checksum mismatch"));
+        }
+        j += 1;
+    }
+    let mut pos = 12;
+    let mut n = 0;
+    while n < count {
+        let (dk, dd, dn) = pack_decode_at(git_dir, &pack[0..pack.len()], pos)?;
+        obj_write(git_dir, &dk, &dd[0..dd.len()])?;
+        pos = dn;
+        n += 1;
+    }
+    return Ok(count);
+}
+
+// Build a delta-free packfile containing `oids` (must exist).
+pub fn pack_build(git_dir: &str, oids: &Vec<String>) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    util_push_str_bytes(&mut out, "PACK");
+    util_push_be32(&mut out, 2i64);
+    util_push_be32(&mut out, oids.len() as i64);
+    let mut i = 0;
+    while i < oids.len() {
+        let obj = obj_read(git_dir, &oids[i])?;
+        let code = obj_type_code(&obj.kind.clone()) as i64;
+        let size = obj.data.len() as i64;
+        // Varint header: type in bits 4-6, size little-endian.
+        let mut first: i64 = (code << 4) | (size & 15i64);
+        let mut rest = size >> 4;
+        if rest != 0i64 {
+            first = first | 128i64;
+        }
+        out.push(first as u8);
+        while rest != 0i64 {
+            let mut byte = rest & 127i64;
+            rest = rest >> 7;
+            if rest != 0i64 {
+                byte = byte | 128i64;
+            }
+            out.push(byte as u8);
+        }
+        let packed = zlib_compress(&obj.data[0..obj.data.len()]);
+        util_push_bytes(&mut out, &packed[0..packed.len()]);
+        i += 1;
+    }
+    let digest = sha1_digest(&out[0..out.len()]);
+    util_push_bytes(&mut out, &digest[0..digest.len()]);
+    return Ok(out);
+}
+
+// ---- tests ----
+
+#[test]
+fn pack_delta_apply() {
+    // base "hello world", delta: src 11, dst 11,
+    // copy off=0 size=6 ("hello "), insert 5 "there".
+    let base = util_str_bytes("hello world");
+    let mut delta: Vec<u8> = Vec::new();
+    delta.push(11u8);
+    delta.push(11u8);
+    delta.push(128u8 + 16u8 + 1u8); // copy, size byte0, offset byte0
+    delta.push(0u8); // offset 0
+    delta.push(6u8); // size 6
+    delta.push(5u8);
+    util_push_str_bytes(&mut delta, "there");
+    let out = match pack_apply_delta(&base[0..base.len()], &delta[0..delta.len()]) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_eq!(e, "no error");
+            Vec::new()
+        },
+    };
+    assert_eq!(util_bytes_str(&out[0..out.len()], 0, out.len()), "hello there");
+}

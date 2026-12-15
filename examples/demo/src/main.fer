@@ -1,0 +1,8 @@
+// demo — embed the git library: print the ferra-git help by
+// calling the CLI entry point with synthetic arguments.
+fn main() {
+    let mut args: Vec<String> = Vec::new();
+    args.push(String::from("ferra-git"));
+    args.push(String::from("--help"));
+    let _ = git::cli::cli_main(&args);
+}

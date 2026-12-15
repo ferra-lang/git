@@ -1,0 +1,629 @@
+// util — byte/string/path helpers shared by the git modules.
+//
+// Ferra notes that shape this file (see packages/gzip and
+// packages/http in ferra-lang for the same idioms):
+// - No hex literals, no `substring`, no integer-parse builtin:
+//   all of those are hand-rolled here.
+// - Slices are Move, so a `&[u8]` parameter is reborrowed as
+//   `&data[0..data.len()]` at call sites that need it again.
+// - `String` is a byte string: `s[i]` is the i-th byte as a
+//   `char`, and `push` appends the low byte, so arbitrary bytes
+//   (including non-UTF-8 path bytes) survive round trips.
+// - Bare function names must be unique across the package, so
+//   every function here is prefixed `util_`.
+
+// ---- bytes <-> string ----
+
+pub fn util_str_bytes(s: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+    return out;
+}
+
+// Byte-exact view of `bytes[start..end]` as a String. The bytes
+// are copied verbatim; this is not UTF-8 validation.
+pub fn util_bytes_str(bytes: &[u8], start: i32, end: i32) -> String {
+    let mut out = String::from("");
+    let mut i = start;
+    while i < end {
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn util_push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut i = 0;
+    while i < bytes.len() {
+        out.push(bytes[i]);
+        i += 1;
+    }
+}
+
+pub fn util_push_str_bytes(out: &mut Vec<u8>, s: &str) {
+    let mut i = 0;
+    while i < s.len() {
+        out.push(s[i] as u8);
+        i += 1;
+    }
+}
+
+pub fn util_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// Index of the first occurrence of `needle` in `hay` at or after
+// `start`, or -1.
+pub fn util_bytes_find(hay: &[u8], needle: &[u8], start: i32) -> i32 {
+    if needle.len() == 0 {
+        return start;
+    }
+    let mut i = start;
+    while i + needle.len() <= hay.len() {
+        let mut ok = true;
+        let mut j = 0;
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false;
+            }
+            j += 1;
+        }
+        if ok {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn util_bytes_starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---- strings ----
+
+// Byte-exact substring `s[start..end]` (clamped to the string).
+pub fn util_substr(s: &str, start: i32, end: i32) -> String {
+    let mut a = start;
+    let mut b = end;
+    if a < 0 {
+        a = 0;
+    }
+    if b > s.len() {
+        b = s.len();
+    }
+    let mut out = String::from("");
+    let mut i = a;
+    while i < b {
+        out.push(s[i]);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn util_trim(s: &str) -> String {
+    let mut a = 0;
+    let mut b = s.len();
+    while a < b {
+        let c = s[a];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            a += 1;
+        } else {
+            break;
+        }
+    }
+    while b > a {
+        let c = s[b - 1];
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            b -= 1;
+        } else {
+            break;
+        }
+    }
+    return util_substr(s, a, b);
+}
+
+// Parse a non-negative decimal integer; -1 on any non-digit,
+// empty input, or a value past 2^31-1 (callers that need i64
+// use util_parse_i64).
+pub fn util_parse_i32(s: &str) -> i32 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10i64 + ((c - 48) as i64);
+        if v > 2147483647 {
+            return -1;
+        }
+        i += 1;
+    }
+    return v as i32;
+}
+
+pub fn util_parse_i64(s: &str) -> i64 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v: i64 = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 57 {
+            return -1;
+        }
+        v = v * 10i64 + ((c - 48) as i64);
+        i += 1;
+    }
+    return v;
+}
+
+// Parse an octal mode as written in tree objects ("100644",
+// "40000"). -1 on bad input.
+pub fn util_parse_octal(s: &str) -> i32 {
+    if s.len() == 0 {
+        return -1;
+    }
+    let mut v = 0;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i] as i32;
+        if c < 48 || c > 55 {
+            return -1;
+        }
+        v = v * 8 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+pub fn util_format_octal(v: i32) -> String {
+    if v == 0 {
+        return String::from("0");
+    }
+    let mut rev = String::from("");
+    let mut n = v;
+    while n > 0 {
+        rev.push((48 + (n % 8)) as char);
+        n = n / 8;
+    }
+    let mut out = String::from("");
+    let mut i = rev.len() - 1;
+    while i >= 0 {
+        out.push(rev[i]);
+        i -= 1;
+    }
+    return out;
+}
+
+// Zero-pad a non-negative integer to `width` decimal digits.
+pub fn util_pad_num(v: i64, width: i32) -> String {
+    let s = format!("{}", v);
+    let mut out = String::from("");
+    let mut i = s.len();
+    while i < width {
+        out.push('0');
+        i += 1;
+    }
+    out.push_str(&s);
+    return out;
+}
+
+// ---- hex ----
+
+pub fn util_hex_digit(d: i32) -> char {
+    if d < 10 {
+        return (48 + d) as char;
+    }
+    return (97 + (d - 10)) as char;
+}
+
+pub fn util_hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i] as i32;
+        out.push(util_hex_digit(b >> 4));
+        out.push(util_hex_digit(b & 15));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn util_hex_value(c: char) -> i32 {
+    let v = c as i32;
+    if v >= 48 && v <= 57 {
+        return v - 48;
+    }
+    if v >= 97 && v <= 102 {
+        return v - 87;
+    }
+    if v >= 65 && v <= 70 {
+        return v - 55;
+    }
+    return -1;
+}
+
+pub fn util_hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err(String::from("odd-length hex string"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let hi = util_hex_value(s[i]);
+        let lo = util_hex_value(s[i + 1]);
+        if hi < 0 || lo < 0 {
+            return Err(String::from("invalid hex string"));
+        }
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    return Ok(out);
+}
+
+pub fn util_is_hex_oid(s: &str) -> bool {
+    if s.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 40 {
+        if util_hex_value(s[i]) < 0 {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---- big-endian integers ----
+
+pub fn util_push_be32(out: &mut Vec<u8>, v: i64) {
+    out.push(((v >> 24) & 255) as u8);
+    out.push(((v >> 16) & 255) as u8);
+    out.push(((v >> 8) & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+pub fn util_be32(bytes: &[u8], off: i32) -> i64 {
+    return (((bytes[off] as i64) << 24) | ((bytes[off + 1] as i64) << 16)
+        | ((bytes[off + 2] as i64) << 8) | (bytes[off + 3] as i64));
+}
+
+// ---- paths ----
+
+// Join two `/`-separated path pieces with exactly one slash.
+// An absolute `b` wins; empty pieces yield the other side.
+pub fn util_join_path(a: &str, b: &str) -> String {
+    if b.len() == 0 {
+        return String::from(a);
+    }
+    if b[0] == '/' {
+        return String::from(b);
+    }
+    if a.len() == 0 {
+        return String::from(b);
+    }
+    if a[a.len() - 1] == '/' {
+        return format!("{}{}", a, b);
+    }
+    return format!("{}/{}", a, b);
+}
+
+// Parent directory of a path, "" when there is none. A trailing
+// slash is ignored (except for the root itself).
+pub fn util_parent_path(p: &str) -> String {
+    let mut end = p.len();
+    while end > 1 && p[end - 1] == '/' {
+        end -= 1;
+    }
+    let mut i = end - 1;
+    while i >= 0 {
+        if p[i] == '/' {
+            if i == 0 {
+                return String::from("/");
+            }
+            return util_substr(p, 0, i);
+        }
+        i -= 1;
+    }
+    return String::from("");
+}
+
+pub fn util_base_name(p: &str) -> String {
+    let mut end = p.len();
+    while end > 1 && p[end - 1] == '/' {
+        end -= 1;
+    }
+    let mut i = end - 1;
+    while i >= 0 {
+        if p[i] == '/' {
+            return util_substr(p, i + 1, end);
+        }
+        i -= 1;
+    }
+    return util_substr(p, 0, end);
+}
+
+// Normalize a user-supplied path: strip a leading "./" (repeated)
+// and a trailing "/" (except root). Does not resolve "..".
+pub fn util_normalize_rel(p: &str) -> String {
+    let mut s = String::from(p);
+    while s.starts_with("./") {
+        s = util_substr(&s, 2, s.len());
+    }
+    if s == "." {
+        return String::from("");
+    }
+    while s.len() > 1 && s[s.len() - 1] == '/' {
+        s = util_substr(&s, 0, s.len() - 1);
+    }
+    return s;
+}
+
+// Split "a/b/c" into ["a", "b", "c"]; empty pieces are dropped.
+pub fn util_split_path(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i <= p.len() {
+        if i == p.len() || p[i] == '/' {
+            if i > start {
+                out.push(util_substr(p, start, i));
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// True when `path` equals `prefix` or lives under `prefix/`.
+pub fn util_path_under(path: &str, prefix: &str) -> bool {
+    if prefix.len() == 0 {
+        return true;
+    }
+    if path == prefix {
+        return true;
+    }
+    if path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == '/' {
+        return true;
+    }
+    return false;
+}
+
+// ---- sorting ----
+
+// Insertion sort of parallel entry lists by path, carrying the
+// mode/oid/size columns along. Entry counts here are index/tree
+// sizes; the sort is O(n^2) worst case, which is fine for the
+// repository sizes this client targets and keeps the code free
+// of comparator plumbing Ferra cannot express (no closures).
+pub fn util_sort_entries(
+    paths: &mut Vec<String>,
+    modes: &mut Vec<i32>,
+    oids: &mut Vec<String>,
+    sizes: &mut Vec<i64>,
+) {
+    let mut i = 1;
+    while i < paths.len() {
+        let mut j = i;
+        while j > 0 && paths[j] < paths[j - 1] {
+            let tp = paths[j].clone();
+            paths[j] = paths[j - 1].clone();
+            paths[j - 1] = tp;
+            let tm = modes[j];
+            modes[j] = modes[j - 1];
+            modes[j - 1] = tm;
+            let to = oids[j].clone();
+            oids[j] = oids[j - 1].clone();
+            oids[j - 1] = to;
+            let ts = sizes[j];
+            sizes[j] = sizes[j - 1];
+            sizes[j - 1] = ts;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+// Sort a Vec<String> in place (insertion sort; see above).
+pub fn util_sort_strings(v: &mut Vec<String>) {
+    let mut i = 1;
+    while i < v.len() {
+        let mut j = i;
+        while j > 0 && v[j] < v[j - 1] {
+            let t = v[j].clone();
+            v[j] = v[j - 1].clone();
+            v[j - 1] = t;
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn util_contains_string(v: &Vec<String>, s: &str) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] == s {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---- base64 (for HTTP Basic auth) ----
+
+pub fn util_base64_encode(bytes: &[u8]) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i] as i32;
+        let mut b1 = 0;
+        let mut b2 = 0;
+        let mut have1 = false;
+        let mut have2 = false;
+        if i + 1 < bytes.len() {
+            b1 = bytes[i + 1] as i32;
+            have1 = true;
+        }
+        if i + 2 < bytes.len() {
+            b2 = bytes[i + 2] as i32;
+            have2 = true;
+        }
+        out.push(alphabet[b0 >> 2]);
+        out.push(alphabet[((b0 & 3) << 4) | (b1 >> 4)]);
+        if have1 {
+            out.push(alphabet[((b1 & 15) << 2) | (b2 >> 6)]);
+        } else {
+            out.push('=');
+        }
+        if have2 {
+            out.push(alphabet[b2 & 63]);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    return out;
+}
+
+// ---- dates ----
+
+// Format a Unix timestamp as git's default log date in UTC:
+// "Tue Nov 14 22:13:20 2023 +0000". Civil-date conversion is
+// Howard Hinnant's days-from-civil inverse; no timezone database
+// exists in Ferra's stdlib, so the offset is always +0000 and
+// the wall time shown is UTC (the instant is exact).
+pub fn util_format_date_utc(ts: i64) -> String {
+    let day_secs: i64 = 86400i64;
+    let days = ts / day_secs;
+    let secs = ts % day_secs;
+    let hh: i64 = secs / 3600i64;
+    let mm: i64 = (secs % 3600i64) / 60i64;
+    let ss: i64 = secs % 60i64;
+    // 1970i64-01i64-01i64 was a Thursday; weekday 0i64 = Sunday.
+    let wd: i64 = ((days % 7i64) + 4i64) % 7i64;
+    let weekdays = "SunMonTueWedThuFriSat";
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    // Civil from days (Hinnant), epoch shifted to 0000i64-03i64-01i64.
+    let z: i64 = days + 719468i64;
+    let era: i64 = z / 146097i64;
+    let doe: i64 = z - era * 146097i64;
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64;
+    let y: i64 = yoe + era * 400i64;
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64;
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 };
+    let year: i64 = if m <= 2i64 { y + 1i64 } else { y };
+    let wd_s = util_substr(weekdays, (wd as i32) * 3, (wd as i32) * 3 + 3);
+    let mon_s = util_substr(months, ((m - 1) as i32) * 3, ((m - 1) as i32) * 3 + 3);
+    return format!(
+        "{} {} {} {}:{}:{} {} +0000",
+        wd_s,
+        mon_s,
+        d,
+        util_pad_num(hh, 2),
+        util_pad_num(mm, 2),
+        util_pad_num(ss, 2),
+        year
+    );
+}
+
+// ---- tests ----
+
+#[test]
+fn util_hex_roundtrip() {
+    let bytes = util_str_bytes("hello");
+    assert_eq!(util_hex_encode(&bytes[0..bytes.len()]), "68656c6c6f");
+    match util_hex_decode("68656c6c6f") {
+        Ok(back) => {
+            assert!(util_bytes_eq(&back[0..back.len()], &bytes[0..bytes.len()]));
+        },
+        Err(_) => {
+            assert!(false);
+        }
+    }
+    assert!(util_is_hex_oid("3b18e512dba79e4c8300dd08aeb37f8e728b8dad"));
+    assert!(!util_is_hex_oid("xyz"));
+}
+
+#[test]
+fn util_path_helpers() {
+    assert_eq!(util_join_path("/a/b", "c"), "/a/b/c");
+    assert_eq!(util_join_path("/a/b/", "c"), "/a/b/c");
+    assert_eq!(util_join_path("/a", "/c"), "/c");
+    assert_eq!(util_join_path("", "c"), "c");
+    assert_eq!(util_parent_path("/a/b/c"), "/a/b");
+    assert_eq!(util_parent_path("/a"), "/");
+    assert_eq!(util_parent_path("a"), "");
+    assert_eq!(util_base_name("/a/b/c.txt"), "c.txt");
+    assert_eq!(util_normalize_rel("./a/b/"), "a/b");
+    assert_eq!(util_normalize_rel("."), "");
+    assert!(util_path_under("a/b/c", "a/b"));
+    assert!(util_path_under("a/b", "a/b"));
+    assert!(!util_path_under("a/bc", "a/b"));
+}
+
+#[test]
+fn util_numbers() {
+    assert_eq!(util_parse_i32("12345"), 12345);
+    assert_eq!(util_parse_i32("12a"), -1);
+    assert_eq!(util_parse_i32(""), -1);
+    assert_eq!(util_parse_octal("100644"), 33188);
+    assert_eq!(util_parse_octal("40000"), 16384);
+    assert_eq!(util_format_octal(33188), "100644");
+    assert_eq!(util_format_octal(16384), "40000");
+    assert_eq!(util_pad_num(7, 4), "0007");
+}
+
+#[test]
+fn util_base64() {
+    let b = util_str_bytes("user:pass");
+    assert_eq!(util_base64_encode(&b[0..b.len()]), "dXNlcjpwYXNz");
+    let e = util_str_bytes("");
+    assert_eq!(util_base64_encode(&e[0..e.len()]), "");
+    let one = util_str_bytes("f");
+    assert_eq!(util_base64_encode(&one[0..one.len()]), "Zg==");
+    let two = util_str_bytes("fo");
+    assert_eq!(util_base64_encode(&two[0..two.len()]), "Zm8=");
+}
+
+#[test]
+fn util_date_format() {
+    // 1700000000 = Tue Nov 14 22:13:20 2023 UTC.
+    assert_eq!(util_format_date_utc(1700000000), "Tue Nov 14 22:13:20 2023 +0000");
+    assert_eq!(util_format_date_utc(0), "Thu Jan 1 00:00:00 1970 +0000");
+}

@@ -1,0 +1,1055 @@
+// cli — the `ferra-git` command line: init, add, status,
+// commit, log, branch, checkout, clone, fetch, push, plus
+// hash-object / cat-file / rev-parse / config helpers.
+
+fn cli_usage() {
+    println!("ferra-git 0.1.0 — a pure-Ferra git client");
+    println!("usage: ferra-git <command> [args]");
+    println!("  init [dir]              create a repository");
+    println!("  add <path>...           stage files ('.' = everything)");
+    println!("  status [--porcelain]    show working tree status");
+    println!("  commit -m <message>     record staged changes");
+    println!("  log [-n N] [--oneline]  show commit history");
+    println!("  branch [name] [-d name] list / create / delete branches");
+    println!("  checkout [-f] [-b] <ref> switch branch or commit");
+    println!("  clone <url> [dir]       clone over smart HTTP");
+    println!("  fetch [url]             fetch from origin (or url)");
+    println!("  push [url] [branch]     push current branch");
+    println!("  hash-object [-w] <file> hash a file as a blob");
+    println!("  cat-file -p <object>    print an object's contents");
+    println!("  rev-parse <ref>         resolve a ref to an oid");
+    println!("  config <key> [value]    get/set user.name, user.email");
+}
+
+fn cli_fail(msg: &str) -> i32 {
+    eprintln!("fatal: {}", msg);
+    return 1;
+}
+
+// Path of `path` (relative to cwd) relative to the worktree
+// root, or "" when outside.
+fn cli_rel_to_work(repo: &Repo, path: &str) -> String {
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(_) => {
+            return String::from("");
+        },
+    };
+    let abs = if path.starts_with("/") {
+        util_normalize_rel(path)
+    } else if path == "." {
+        cwd.clone()
+    } else {
+        format!("{}/{}", cwd, util_normalize_rel(path))
+    };
+    if abs == repo.work {
+        return String::from("");
+    }
+    if abs.starts_with(&format!("{}/", repo.work)) {
+        return util_substr(&abs, repo.work.len() + 1, abs.len());
+    }
+    return String::from("");
+}
+
+fn cli_head_tree_entries(repo: &Repo) -> ObjEntries {
+    let mut entries = obj_entries_new();
+    match repo_resolve(&repo.git_dir.clone(), "HEAD") {
+        Ok(oid) => {
+            match obj_read(&repo.git_dir.clone(), &oid) {
+                Ok(obj) => {
+                    if obj.kind == "commit" {
+                        match obj_parse_commit(&obj.data[0..obj.data.len()]) {
+                            Ok(commit) => {
+                                let _ = obj_flatten_tree(
+                                    &repo.git_dir.clone(),
+                                    &commit.tree.clone(),
+                                    "",
+                                    &mut entries,
+                                );
+                            },
+                            Err(_) => {},
+                        }
+                    }
+                },
+                Err(_) => {},
+            }
+        },
+        Err(_) => {},
+    }
+    obj_entries_sort(&mut entries);
+    return entries;
+}
+
+// Unstaged changes: index entries whose worktree content
+// differs (or is missing). Returns paths.
+fn cli_unstaged(repo: &Repo, index: &ObjEntries) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < index.paths.len() {
+        let full = format!("{}/{}", repo.work, index.paths[i]);
+        if !repo_file_exists(&full) || repo_is_dir(&full) {
+            out.push(index.paths[i].clone());
+        } else {
+            match repo_hash_file(&repo.git_dir.clone(), &repo.work.clone(), &index.paths[i], false) {
+                Ok(h) => {
+                    if h.0 != index.oids[i] {
+                        out.push(index.paths[i].clone());
+                    }
+                },
+                Err(_) => {
+                    out.push(index.paths[i].clone());
+                },
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn cli_cmd_init(args: &Vec<String>) -> i32 {
+    let dir = if args.len() > 2 {
+        args[2].clone()
+    } else {
+        String::from(".")
+    };
+    let abs = if dir.starts_with("/") {
+        dir.clone()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => {
+                if dir == "." {
+                    cwd
+                } else {
+                    format!("{}/{}", cwd, util_normalize_rel(&dir))
+                }
+            },
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    };
+    match std::fs::create_dir_all(&abs) {
+        Ok(()) => {},
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+    match repo_init(&abs) {
+        Ok(existed) => {
+            if existed {
+                println!("Reinitialized existing Git repository in {}/.git/", abs);
+            } else {
+                println!("Initialized empty Git repository in {}/.git/", abs);
+            }
+            return 0;
+        },
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+}
+
+fn cli_cmd_add(repo: &Repo, args: &Vec<String>) -> i32 {
+    if args.len() < 3 {
+        return cli_fail("nothing specified, nothing added");
+    }
+    let mut index = match index_read(&repo.git_dir.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let scanned = repo_scan(&repo.work.clone());
+    let mut i = 2;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "." || arg == "-A" || arg == "--all" {
+            // Stage every worktree file; drop deleted tracked.
+            let mut k = 0;
+            while k < scanned.paths.len() {
+                match cli_stage_file(repo, &mut index, &scanned.paths[k]) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return cli_fail(&e);
+                    },
+                }
+                k += 1;
+            }
+            let mut k2 = 0;
+            while k2 < index.paths.len() {
+                if obj_entries_find(&scanned, &index.paths[k2]) < 0 {
+                    obj_entries_remove(&mut index, k2);
+                } else {
+                    k2 += 1;
+                }
+            }
+        } else {
+            let rel = cli_rel_to_work(repo, arg);
+            let full = format!("{}/{}", repo.work, rel);
+            if rel.len() > 0 && repo_is_dir(&full) {
+                let mut k = 0;
+                let mut any = false;
+                while k < scanned.paths.len() {
+                    if util_path_under(&scanned.paths[k], &rel) {
+                        any = true;
+                        match cli_stage_file(repo, &mut index, &scanned.paths[k]) {
+                            Ok(()) => {},
+                            Err(e) => {
+                                return cli_fail(&e);
+                            },
+                        }
+                    }
+                    k += 1;
+                }
+                if !any {
+                    return cli_fail(&format!("pathspec '{}' did not match any files", arg));
+                }
+            } else if rel.len() > 0 && repo_file_exists(&full) {
+                match cli_stage_file(repo, &mut index, &rel) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return cli_fail(&e);
+                    },
+                }
+            } else if obj_entries_find(&index, &rel) >= 0 {
+                // Deleted tracked file: stage the deletion.
+                let at = obj_entries_find(&index, &rel);
+                obj_entries_remove(&mut index, at);
+            } else {
+                return cli_fail(&format!("pathspec '{}' did not match any files", arg));
+            }
+        }
+        i += 1;
+    }
+    match index_write(&repo.git_dir.clone(), &index) {
+        Ok(()) => {
+            return 0;
+        },
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+}
+
+fn cli_stage_file(repo: &Repo, index: &mut ObjEntries, rel: &str) -> Result<(), String> {
+    let (h_oid, h_size) = repo_hash_file(&repo.git_dir.clone(), &repo.work.clone(), rel, true)?;
+    let at = obj_entries_find(&*index, rel);
+    if at >= 0 {
+        index.oids[at] = h_oid;
+        index.sizes[at] = h_size;
+        // Preserve an existing executable/symlink mode; Ferra
+        // has no stat, so new files are always 100644.
+    } else {
+        obj_entries_push(&mut *index, String::from(rel), 33188, h_oid, h_size);
+    }
+    return Ok(());
+}
+
+fn cli_cmd_status(repo: &Repo, args: &Vec<String>) -> i32 {
+    let porcelain = args.len() > 2 && args[2] == "--porcelain";
+    let index = match index_read(&repo.git_dir.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let head = cli_head_tree_entries(repo);
+    let scanned = repo_scan(&repo.work.clone());
+    // Staged: index vs HEAD tree.
+    let mut staged: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < index.paths.len() {
+        let at = obj_entries_find(&head, &index.paths[i]);
+        if at < 0 || head.oids[at] != index.oids[i] {
+            staged.push(index.paths[i].clone());
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < head.paths.len() {
+        if obj_entries_find(&index, &head.paths[i]) < 0 {
+            staged.push(head.paths[i].clone());
+        }
+        i += 1;
+    }
+    util_sort_strings(&mut staged);
+    let unstaged = cli_unstaged(repo, &index);
+    let mut untracked: Vec<String> = Vec::new();
+    i = 0;
+    while i < scanned.paths.len() {
+        if obj_entries_find(&index, &scanned.paths[i]) < 0 {
+            untracked.push(scanned.paths[i].clone());
+        }
+        i += 1;
+    }
+    if porcelain {
+        let mut k = 0;
+        while k < staged.len() {
+            println!("M  {}", staged[k]);
+            k += 1;
+        }
+        k = 0;
+        while k < unstaged.len() {
+            println!(" M {}", unstaged[k]);
+            k += 1;
+        }
+        k = 0;
+        while k < untracked.len() {
+            println!("?? {}", untracked[k]);
+            k += 1;
+        }
+        return 0;
+    }
+    let branch = repo_head_branch(&repo.git_dir.clone());
+    if branch.len() > 0 {
+        println!("On branch {}", branch);
+    } else {
+        println!("HEAD detached");
+    }
+    if staged.len() > 0 {
+        println!("Changes to be committed:");
+        let mut k = 0;
+        while k < staged.len() {
+            println!("\t{}", staged[k]);
+            k += 1;
+        }
+    }
+    if unstaged.len() > 0 {
+        println!("Changes not staged for commit:");
+        let mut k = 0;
+        while k < unstaged.len() {
+            println!("\tmodified:   {}", unstaged[k]);
+            k += 1;
+        }
+    }
+    if untracked.len() > 0 {
+        println!("Untracked files:");
+        let mut k = 0;
+        while k < untracked.len() {
+            println!("\t{}", untracked[k]);
+            k += 1;
+        }
+    }
+    if staged.len() == 0 && unstaged.len() == 0 && untracked.len() == 0 {
+        println!("nothing to commit, working tree clean");
+    }
+    return 0;
+}
+
+fn cli_cmd_commit(repo: &Repo, args: &Vec<String>) -> i32 {
+    let mut message = String::from("");
+    let mut i = 2;
+    while i < args.len() {
+        if (args[i] == "-m" || args[i] == "--message") && i + 1 < args.len() {
+            if message.len() > 0 {
+                message.push_str("\n\n");
+            }
+            message.push_str(&args[i + 1]);
+            i += 2;
+        } else {
+            return cli_fail(&format!("unknown commit argument: {}", args[i]));
+        }
+    }
+    if message.len() == 0 {
+        return cli_fail("no commit message (use -m <message>)");
+    }
+    let mut index = match index_read(&repo.git_dir.clone()) {
+        Ok(v) => v,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let tree = match obj_build_tree(&repo.git_dir.clone(), &mut index, true) {
+        Ok(t) => t,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let mut parents: Vec<String> = Vec::new();
+    match repo_resolve(&repo.git_dir.clone(), "HEAD") {
+        Ok(parent) => {
+            // Refuse an empty commit (same tree as parent).
+            match obj_read(&repo.git_dir.clone(), &parent) {
+                Ok(obj) => {
+                    match obj_parse_commit(&obj.data[0..obj.data.len()]) {
+                        Ok(pc) => {
+                            if pc.tree == tree {
+                                println!("nothing to commit, working tree clean");
+                                return 1;
+                            }
+                        },
+                        Err(_) => {},
+                    }
+                },
+                Err(_) => {},
+            }
+            parents.push(parent);
+        },
+        Err(_) => {},
+    }
+    let ident = repo_ident(&repo.git_dir.clone());
+    let bytes = obj_commit_bytes(&tree, &parents, &ident, &ident, &message);
+    let oid = match obj_write(&repo.git_dir.clone(), "commit", &bytes[0..bytes.len()]) {
+        Ok(o) => o,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let head_ref = repo_head_ref(&repo.git_dir.clone());
+    if head_ref.len() > 0 {
+        match repo_update_ref(&repo.git_dir.clone(), &head_ref, &oid) {
+            Ok(()) => {},
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    } else {
+        match std::fs::write(&format!("{}/HEAD", repo.git_dir), &format!("{}\n", &oid)) {
+            Ok(()) => {},
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    }
+    let branch = repo_head_branch(&repo.git_dir.clone());
+    let subject = message.split("\n")[0].clone();
+    println!("[{} {}] {}", branch, util_substr(&oid, 0, 7), subject);
+    return 0;
+}
+
+fn cli_cmd_log(repo: &Repo, args: &Vec<String>) -> i32 {
+    let mut limit = -1;
+    let mut oneline = false;
+    let mut start = String::from("HEAD");
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--oneline" {
+            oneline = true;
+            i += 1;
+        } else if args[i] == "-n" && i + 1 < args.len() {
+            limit = util_parse_i32(&args[i + 1]);
+            i += 2;
+        } else if args[i].starts_with("-") && args[i].len() > 1 {
+            limit = util_parse_i32(&util_substr(&args[i], 1, args[i].len()));
+            i += 1;
+        } else {
+            start = args[i].clone();
+            i += 1;
+        }
+    }
+    let mut oid = match repo_resolve(&repo.git_dir.clone(), &start) {
+        Ok(o) => o,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    // First-parent walk.
+    let mut shown = 0;
+    loop {
+        if limit >= 0 && shown >= limit {
+            break;
+        }
+        let obj = match obj_read(&repo.git_dir.clone(), &oid) {
+            Ok(o) => o,
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        };
+        if obj.kind == "tag" {
+            let text = util_bytes_str(&obj.data[0..obj.data.len()], 0, obj.data.len());
+            let lines = text.split("\n");
+            let mut next = String::from("");
+            let mut k = 0;
+            while k < lines.len() {
+                if lines[k].starts_with("object ") {
+                    next = util_trim(&util_substr(&lines[k], 7, lines[k].len()));
+                }
+                k += 1;
+            }
+            if next.len() == 0 {
+                return cli_fail("tag without object");
+            }
+            oid = next;
+            continue;
+        }
+        if obj.kind != "commit" {
+            return cli_fail(&format!("{} is a {}, not a commit", &oid, obj.kind));
+        }
+        let commit = match obj_parse_commit(&obj.data[0..obj.data.len()]) {
+            Ok(c) => c,
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        };
+        let subject = commit.message.split("\n")[0].clone();
+        if oneline {
+            println!("{} {}", util_substr(&oid, 0, 7), subject);
+        } else {
+            if shown > 0 {
+                println!("");
+            }
+            println!("commit {}", &oid);
+            println!("Author: {}", obj_ident_name_email(&commit.author.clone()));
+            println!("Date:   {}", util_format_date_utc(commit.author_time));
+            println!("");
+            let lines = commit.message.split("\n");
+            let mut k = 0;
+            while k < lines.len() {
+                if lines[k].len() > 0 {
+                    println!("    {}", lines[k]);
+                }
+                k += 1;
+            }
+        }
+        shown += 1;
+        if commit.parents.len() == 0 {
+            break;
+        }
+        oid = commit.parents[0].clone();
+    }
+    return 0;
+}
+
+fn cli_cmd_branch(repo: &Repo, args: &Vec<String>) -> i32 {
+    if args.len() > 3 && (args[2] == "-d" || args[2] == "-D") {
+        let name = &args[3];
+        if name == repo_head_branch(&repo.git_dir.clone()) {
+            return cli_fail(&format!("cannot delete the current branch '{}'", name));
+        }
+        let path = format!("{}/refs/heads/{}", repo.git_dir, name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                println!("Deleted branch {} (was {}).", name, "");
+                return 0;
+            },
+            Err(_) => {
+                return cli_fail(&format!("branch '{}' not found", name));
+            },
+        }
+    }
+    if args.len() > 2 {
+        let name = &args[2];
+        if repo_read_ref(&repo.git_dir.clone(), &format!("refs/heads/{}", name)).len() > 0 {
+            return cli_fail(&format!("a branch named '{}' already exists", name));
+        }
+        let oid = match repo_resolve(&repo.git_dir.clone(), "HEAD") {
+            Ok(o) => o,
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        };
+        match repo_update_ref(&repo.git_dir.clone(), &format!("refs/heads/{}", name), &oid) {
+            Ok(()) => {
+                return 0;
+            },
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    }
+    let current = repo_head_branch(&repo.git_dir.clone());
+    let branches = repo_branches(&repo.git_dir.clone());
+    let mut i = 0;
+    while i < branches.len() {
+        if branches[i] == current {
+            println!("* {}", branches[i]);
+        } else {
+            println!("  {}", branches[i]);
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+fn cli_cmd_checkout(repo: &Repo, args: &Vec<String>) -> i32 {
+    let mut force = false;
+    let mut create = false;
+    let mut target = String::from("");
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "-f" || args[i] == "--force" {
+            force = true;
+        } else if args[i] == "-b" {
+            create = true;
+        } else {
+            target = args[i].clone();
+        }
+        i += 1;
+    }
+    if target.len() == 0 {
+        return cli_fail("no branch or commit given");
+    }
+    if !force {
+        let index = match index_read(&repo.git_dir.clone()) {
+            Ok(v) => v,
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        };
+        let dirty = cli_unstaged(repo, &index);
+        if dirty.len() > 0 {
+            return cli_fail(&format!(
+                "local changes to '{}' would be overwritten (use -f to force)",
+                dirty[0]
+            ));
+        }
+    }
+    if create {
+        if repo_read_ref(&repo.git_dir.clone(), &format!("refs/heads/{}", target)).len() > 0 {
+            return cli_fail(&format!("a branch named '{}' already exists", target));
+        }
+        match repo_resolve(&repo.git_dir.clone(), "HEAD") {
+            Ok(oid) => {
+                match repo_update_ref(&repo.git_dir.clone(), &format!("refs/heads/{}", target), &oid) {
+                    Ok(()) => {},
+                    Err(e) => {
+                        return cli_fail(&e);
+                    },
+                }
+            },
+            Err(_) => {},
+        }
+        match std::fs::write(
+            &format!("{}/HEAD", repo.git_dir),
+            &format!("ref: refs/heads/{}\n", target),
+        ) {
+            Ok(()) => {},
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+        println!("Switched to a new branch '{}'", target);
+        return 0;
+    }
+    let is_branch =
+        repo_read_ref(&repo.git_dir.clone(), &format!("refs/heads/{}", target)).len() > 0;
+    let oid = match repo_resolve(&repo.git_dir.clone(), &target) {
+        Ok(o) => o,
+        Err(e) => {
+            return cli_fail(&format!("pathspec '{}' did not match: {}", target, e));
+        },
+    };
+    match repo_checkout_tree(repo, &oid) {
+        Ok(_) => {},
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+    if is_branch {
+        match std::fs::write(
+            &format!("{}/HEAD", repo.git_dir),
+            &format!("ref: refs/heads/{}\n", target),
+        ) {
+            Ok(()) => {},
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+        println!("Switched to branch '{}'", target);
+    } else {
+        match std::fs::write(&format!("{}/HEAD", repo.git_dir), &format!("{}\n", &oid)) {
+            Ok(()) => {},
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+        println!("HEAD is now at {} (detached)", util_substr(&oid, 0, 7));
+    }
+    return 0;
+}
+
+// URL of [remote "origin"] from config, "" when absent.
+fn cli_origin_url(git_dir: &str) -> String {
+    let text = match std::fs::read_to_string(&format!("{}/config", git_dir)) {
+        Ok(t) => t,
+        Err(_) => {
+            return String::from("");
+        },
+    };
+    let mut in_origin = false;
+    let lines = text.split("\n");
+    let mut i = 0;
+    while i < lines.len() {
+        let line = util_trim(&lines[i]);
+        if line.starts_with("[") {
+            in_origin = line == "[remote \"origin\"]";
+        } else if in_origin {
+            let eq = line.split("=");
+            if eq.len() >= 2 && util_trim(&eq[0]) == "url" {
+                return util_trim(&eq[1]);
+            }
+        }
+        i += 1;
+    }
+    return String::from("");
+}
+
+fn cli_cmd_clone(args: &Vec<String>) -> i32 {
+    if args.len() < 3 {
+        return cli_fail("clone needs a URL");
+    }
+    let url = &args[2];
+    let mut dir = String::from("");
+    if args.len() > 3 {
+        dir = args[3].clone();
+    } else {
+        let parts = url.split("/");
+        dir = parts[parts.len() - 1].clone();
+        if dir.ends_with(".git") {
+            dir = util_substr(&dir, 0, dir.len() - 4);
+        }
+    }
+    let cwd = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    let work = if dir.starts_with("/") {
+        dir.clone()
+    } else {
+        format!("{}/{}", cwd, dir)
+    };
+    if repo_is_dir(&work) {
+        match std::fs::read_dir(&work) {
+            Ok(names) => {
+                if names.len() > 0 {
+                    return cli_fail(&format!(
+                        "destination path '{}' already exists and is not an empty directory",
+                        dir
+                    ));
+                }
+            },
+            Err(_) => {},
+        }
+    }
+    println!("Cloning into '{}'...", dir);
+    match std::fs::create_dir_all(&work) {
+        Ok(()) => {},
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+    match repo_init(&work) {
+        Ok(_) => {},
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+    let git_dir = format!("{}/.git", work);
+    // Record origin.
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        url
+    );
+    let _ = std::fs::write(&format!("{}/config", git_dir), &config);
+    let refs = match remote_fetch(&git_dir, url) {
+        Ok(r) => r,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    // Local branch = remote HEAD branch (fallback: main/master).
+    let mut branch = String::from("");
+    if refs.head_ref.starts_with("refs/heads/") {
+        branch = util_substr(&refs.head_ref.clone(), 11, refs.head_ref.len());
+    }
+    if branch.len() == 0
+        || repo_read_ref(&git_dir, &format!("refs/remotes/origin/{}", branch)).len() == 0
+    {
+        let mut i = 0;
+        branch = String::from("");
+        while i < refs.names.len() {
+            if refs.names[i].starts_with("refs/heads/") {
+                branch = util_substr(&refs.names[i], 11, refs.names[i].len());
+                break;
+            }
+            i += 1;
+        }
+    }
+    if branch.len() == 0 {
+        println!("warning: remote HEAD refers to nonexistent ref, unable to checkout");
+        return 0;
+    }
+    let oid = repo_read_ref(&git_dir, &format!("refs/remotes/origin/{}", branch));
+    match repo_update_ref(&git_dir, &format!("refs/heads/{}", branch), &oid) {
+        Ok(()) => {},
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+    let _ = std::fs::write(
+        &format!("{}/HEAD", git_dir),
+        &format!("ref: refs/heads/{}\n", branch),
+    );
+    let repo = Repo { work: work, git_dir: git_dir };
+    match repo_checkout_tree(&repo, &oid) {
+        Ok(_) => {
+            return 0;
+        },
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+}
+
+fn cli_cmd_fetch(repo: &Repo, args: &Vec<String>) -> i32 {
+    let url = if args.len() > 2 {
+        args[2].clone()
+    } else {
+        cli_origin_url(&repo.git_dir.clone())
+    };
+    if url.len() == 0 {
+        return cli_fail("no remote configured (pass a URL)");
+    }
+    match remote_fetch(&repo.git_dir.clone(), &url) {
+        Ok(refs) => {
+            let mut i = 0;
+            while i < refs.names.len() {
+                if refs.names[i].starts_with("refs/heads/") {
+                    println!(
+                        " * [branch]          {} -> origin/{}",
+                        util_substr(&refs.names[i], 11, refs.names[i].len()),
+                        util_substr(&refs.names[i], 11, refs.names[i].len())
+                    );
+                }
+                i += 1;
+            }
+            return 0;
+        },
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+}
+
+fn cli_cmd_push(repo: &Repo, args: &Vec<String>) -> i32 {
+    let mut url = cli_origin_url(&repo.git_dir.clone());
+    let mut branch = repo_head_branch(&repo.git_dir.clone());
+    let mut i = 2;
+    while i < args.len() {
+        if args[i].contains("://") {
+            url = args[i].clone();
+        } else {
+            branch = args[i].clone();
+        }
+        i += 1;
+    }
+    if url.len() == 0 {
+        return cli_fail("no remote configured (pass a URL)");
+    }
+    if branch.len() == 0 {
+        return cli_fail("cannot push from a detached HEAD");
+    }
+    let oid = match repo_resolve(&repo.git_dir.clone(), &branch) {
+        Ok(o) => o,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    match remote_push(&repo.git_dir.clone(), &url, &branch, &oid) {
+        Ok(()) => {
+            return 0;
+        },
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    }
+}
+
+pub fn cli_main(args: &Vec<String>) -> i32 {
+    if args.len() < 2 {
+        cli_usage();
+        return 1;
+    }
+    let cmd = &args[1];
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        cli_usage();
+        return 0;
+    }
+    if cmd == "--version" || cmd == "version" {
+        println!("ferra-git 0.1.0");
+        return 0;
+    }
+    if cmd == "init" {
+        return cli_cmd_init(&*args);
+    }
+    if cmd == "clone" {
+        return cli_cmd_clone(&*args);
+    }
+    let repo = match repo_discover() {
+        Ok(r) => r,
+        Err(e) => {
+            return cli_fail(&e);
+        },
+    };
+    if cmd == "add" {
+        return cli_cmd_add(&repo, &*args);
+    }
+    if cmd == "status" {
+        return cli_cmd_status(&repo, &*args);
+    }
+    if cmd == "commit" {
+        return cli_cmd_commit(&repo, &*args);
+    }
+    if cmd == "log" {
+        return cli_cmd_log(&repo, &*args);
+    }
+    if cmd == "branch" {
+        return cli_cmd_branch(&repo, &*args);
+    }
+    if cmd == "checkout" || cmd == "switch" {
+        return cli_cmd_checkout(&repo, &*args);
+    }
+    if cmd == "fetch" {
+        return cli_cmd_fetch(&repo, &*args);
+    }
+    if cmd == "push" {
+        return cli_cmd_push(&repo, &*args);
+    }
+    if cmd == "hash-object" {
+        let mut write = false;
+        let mut file = String::from("");
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "-w" {
+                write = true;
+            } else {
+                file = args[i].clone();
+            }
+            i += 1;
+        }
+        match std::fs::read_bytes(&file) {
+            Ok(data) => {
+                if write {
+                    match obj_write(&repo.git_dir.clone(), "blob", &data[0..data.len()]) {
+                        Ok(oid) => {
+                            println!("{}", oid);
+                            return 0;
+                        },
+                        Err(e) => {
+                            return cli_fail(&e);
+                        },
+                    }
+                }
+                println!("{}", obj_hash("blob", &data[0..data.len()]));
+                return 0;
+            },
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    }
+    if cmd == "cat-file" {
+        if args.len() < 4 {
+            return cli_fail("cat-file needs -p <object>");
+        }
+        let oid = match repo_resolve(&repo.git_dir.clone(), &args[3]) {
+            Ok(o) => o,
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        };
+        match obj_read(&repo.git_dir.clone(), &oid) {
+            Ok(obj) => {
+                if args[2] == "-t" {
+                    println!("{}", obj.kind);
+                } else if obj.kind == "tree" {
+                    match obj_parse_tree(&obj.data[0..obj.data.len()]) {
+                        Ok(entries) => {
+                            let mut i = 0;
+                            while i < entries.paths.len() {
+                                println!(
+                                    "{} {} {}\t{}",
+                                    util_format_octal(entries.modes[i]),
+                                    if entries.modes[i] == 16384 { "tree" } else { "blob" },
+                                    entries.oids[i],
+                                    entries.paths[i]
+                                );
+                                i += 1;
+                            }
+                        },
+                        Err(e) => {
+                            return cli_fail(&e);
+                        },
+                    }
+                } else {
+                    print!("{}", util_bytes_str(&obj.data[0..obj.data.len()], 0, obj.data.len()));
+                }
+                return 0;
+            },
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    }
+    if cmd == "rev-parse" {
+        if args.len() < 3 {
+            return cli_fail("rev-parse needs a ref");
+        }
+        match repo_resolve(&repo.git_dir.clone(), &args[2]) {
+            Ok(oid) => {
+                println!("{}", oid);
+                return 0;
+            },
+            Err(e) => {
+                return cli_fail(&e);
+            },
+        }
+    }
+    if cmd == "config" {
+        if args.len() < 3 {
+            return cli_fail("config needs a key");
+        }
+        let parts = args[2].split(".");
+        if parts.len() != 2 {
+            return cli_fail("config key must look like user.name");
+        }
+        if args.len() > 3 {
+            // Rewrite config with the new value (simple sections).
+            let name = if parts[1] == "name" {
+                args[3].clone()
+            } else {
+                repo_config_get(&repo.git_dir.clone(), "user", "name")
+            };
+            let email = if parts[1] == "email" {
+                args[3].clone()
+            } else {
+                repo_config_get(&repo.git_dir.clone(), "user", "email")
+            };
+            let origin = cli_origin_url(&repo.git_dir.clone());
+            let mut text = String::from(
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n",
+            );
+            if origin.len() > 0 {
+                text.push_str(&format!(
+                    "[remote \"origin\"]\n\turl = {}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+                    origin
+                ));
+            }
+            text.push_str("[user]\n");
+            if name.len() > 0 {
+                text.push_str(&format!("\tname = {}\n", name));
+            }
+            if email.len() > 0 {
+                text.push_str(&format!("\temail = {}\n", email));
+            }
+            match std::fs::write(&format!("{}/config", repo.git_dir), &text) {
+                Ok(()) => {
+                    return 0;
+                },
+                Err(e) => {
+                    return cli_fail(&e);
+                },
+            }
+        }
+        let value = repo_config_get(&repo.git_dir.clone(), &parts[0], &parts[1]);
+        if value.len() == 0 {
+            return 1;
+        }
+        println!("{}", value);
+        return 0;
+    }
+    eprintln!("ferra-git: '{}' is not a ferra-git command. See 'ferra-git --help'.", cmd);
+    return 1;
+}

@@ -1,0 +1,606 @@
+// object — the git object store: loose objects on disk, object
+// hashing, commit/tree parsing, tree building from index
+// entries and tree flattening back to entries.
+//
+// Objects are stored loose only (`.git/objects/xx/yyyy...`,
+// zlib-compressed `"<type> <len>\0<body>"`). Packfiles received
+// from a remote are exploded into loose objects by the pack
+// module; packfiles already on disk (e.g. after `git gc` by
+// host git) are read through the pack module but never written.
+// That keeps one simple, host-git-compatible storage form.
+
+pub struct ObjData {
+    kind: String,
+    data: Vec<u8>,
+}
+
+// Parallel entry lists (Ferra has no Vec<Struct>): one row per
+// file, columns in lockstep. Used for index entries, flattened
+// trees and worktree scans. `sizes` is -1 when unknown.
+pub struct ObjEntries {
+    paths: Vec<String>,
+    modes: Vec<i32>,
+    oids: Vec<String>,
+    sizes: Vec<i64>,
+}
+
+pub fn obj_entries_new() -> ObjEntries {
+    let paths: Vec<String> = Vec::new();
+    let modes: Vec<i32> = Vec::new();
+    let oids: Vec<String> = Vec::new();
+    let sizes: Vec<i64> = Vec::new();
+    return ObjEntries { paths: paths, modes: modes, oids: oids, sizes: sizes };
+}
+
+pub fn obj_entries_push(
+    e: &mut ObjEntries,
+    path: String,
+    mode: i32,
+    oid: String,
+    size: i64,
+) {
+    e.paths.push(path);
+    e.modes.push(mode);
+    e.oids.push(oid);
+    e.sizes.push(size);
+}
+
+// Row index of `path`, or -1.
+pub fn obj_entries_find(e: &ObjEntries, path: &str) -> i32 {
+    let mut i = 0;
+    while i < e.paths.len() {
+        if e.paths[i] == path {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn obj_entries_sort(e: &mut ObjEntries) {
+    util_sort_entries(&mut e.paths, &mut e.modes, &mut e.oids, &mut e.sizes);
+}
+
+// Remove row `idx` (swap-with-last would break sort order, so
+// shift; entry counts are small).
+pub fn obj_entries_remove(e: &mut ObjEntries, idx: i32) {
+    let mut i = idx;
+    while i + 1 < e.paths.len() {
+        e.paths[i] = e.paths[i + 1].clone();
+        e.modes[i] = e.modes[i + 1];
+        e.oids[i] = e.oids[i + 1].clone();
+        e.sizes[i] = e.sizes[i + 1];
+        i += 1;
+    }
+    let n = e.paths.len() - 1;
+    // Truncate by rebuilding: Ferra Vec has no pop/remove.
+    let mut paths: Vec<String> = Vec::new();
+    let mut modes: Vec<i32> = Vec::new();
+    let mut oids: Vec<String> = Vec::new();
+    let mut sizes: Vec<i64> = Vec::new();
+    let mut j = 0;
+    while j < n {
+        paths.push(e.paths[j].clone());
+        modes.push(e.modes[j]);
+        oids.push(e.oids[j].clone());
+        sizes.push(e.sizes[j]);
+        j += 1;
+    }
+    e.paths = paths;
+    e.modes = modes;
+    e.oids = oids;
+    e.sizes = sizes;
+}
+
+// ---- type codes ----
+
+pub fn obj_type_code(kind: &str) -> i32 {
+    if kind == "commit" {
+        return 1;
+    }
+    if kind == "tree" {
+        return 2;
+    }
+    if kind == "blob" {
+        return 3;
+    }
+    if kind == "tag" {
+        return 4;
+    }
+    return 0;
+}
+
+pub fn obj_type_name(code: i32) -> String {
+    if code == 1 {
+        return String::from("commit");
+    }
+    if code == 2 {
+        return String::from("tree");
+    }
+    if code == 3 {
+        return String::from("blob");
+    }
+    if code == 4 {
+        return String::from("tag");
+    }
+    return String::from("");
+}
+
+// ---- hashing and loose storage ----
+
+// The object id `data` would have as an object of type `kind`,
+// without writing anything.
+pub fn obj_hash(kind: &str, data: &[u8]) -> String {
+    let header = format!("{} {}", kind, data.len());
+    let mut full: Vec<u8> = Vec::new();
+    util_push_str_bytes(&mut full, &header);
+    full.push(0u8);
+    util_push_bytes(&mut full, &data[0..data.len()]);
+    return sha1_hex(&full[0..full.len()]);
+}
+
+pub fn obj_loose_path(git_dir: &str, oid: &str) -> String {
+    let dir = util_join_path(git_dir, "objects");
+    let sub = util_join_path(&dir, &util_substr(oid, 0, 2));
+    return util_join_path(&sub, &util_substr(oid, 2, 40));
+}
+
+pub fn obj_loose_exists(git_dir: &str, oid: &str) -> bool {
+    let path = obj_loose_path(git_dir, oid);
+    match std::fs::read_up_to(&path, 1) {
+        Ok(_) => {
+            return true;
+        },
+        Err(_) => {
+            return false;
+        }
+    }
+}
+
+pub fn obj_exists(git_dir: &str, oid: &str) -> bool {
+    if obj_loose_exists(git_dir, oid) {
+        return true;
+    }
+    return pack_object_exists(git_dir, oid);
+}
+
+// Write `data` as a loose object (no-op when it already exists,
+// which also avoids fighting host git's read-only loose files).
+// Returns the object id.
+pub fn obj_write(git_dir: &str, kind: &str, data: &[u8]) -> Result<String, String> {
+    let oid = obj_hash(kind, &data[0..data.len()]);
+    if obj_exists(git_dir, &oid) {
+        return Ok(oid.clone());
+    }
+    let header = format!("{} {}", kind, data.len());
+    let mut full: Vec<u8> = Vec::new();
+    util_push_str_bytes(&mut full, &header);
+    full.push(0u8);
+    util_push_bytes(&mut full, &data[0..data.len()]);
+    let packed = zlib_compress(&full[0..full.len()]);
+    let path = obj_loose_path(git_dir, &oid);
+    let parent = util_parent_path(&path);
+    std::fs::create_dir_all(&parent)?;
+    std::fs::write_bytes(&path, &packed[0..packed.len()])?;
+    return Ok(oid);
+}
+
+// Read and parse a loose object file's inflated bytes:
+// "<type> <len>\0<body>".
+fn obj_parse_loose(raw: &[u8], oid: &str) -> Result<ObjData, String> {
+    let mut sp = -1;
+    let mut nul = -1;
+    let mut i = 0;
+    while i < raw.len() && i < 64 {
+        if raw[i] == 32 && sp < 0 {
+            sp = i;
+        }
+        if raw[i] == 0 {
+            nul = i;
+            break;
+        }
+        i += 1;
+    }
+    if sp < 0 || nul < 0 {
+        return Err(format!("corrupt object {}: bad header", oid));
+    }
+    let kind = util_bytes_str(&raw[0..raw.len()], 0, sp);
+    if obj_type_code(&kind) == 0 {
+        return Err(format!("corrupt object {}: unknown type {}", oid, kind));
+    }
+    let size_s = util_bytes_str(&raw[0..raw.len()], sp + 1, nul);
+    let size = util_parse_i32(&size_s);
+    if size < 0 || nul + 1 + size != raw.len() {
+        return Err(format!("corrupt object {}: size mismatch", oid));
+    }
+    let mut data: Vec<u8> = Vec::new();
+    let mut j = nul + 1;
+    while j < raw.len() {
+        data.push(raw[j]);
+        j += 1;
+    }
+    return Ok(ObjData { kind: kind, data: data });
+}
+
+// Read an object by id: loose first, then any packfile in
+// `.git/objects/pack`.
+pub fn obj_read(git_dir: &str, oid: &str) -> Result<ObjData, String> {
+    if !util_is_hex_oid(oid) {
+        return Err(format!("invalid object id: {}", oid));
+    }
+    let path = obj_loose_path(git_dir, oid);
+    match std::fs::read_bytes(&path) {
+        Ok(packed) => {
+            let raw = zlib_decompress(&packed[0..packed.len()])?;
+            return obj_parse_loose(&raw[0..raw.len()], oid);
+        },
+        Err(_) => {},
+    }
+    return pack_read_object(git_dir, oid);
+}
+
+// ---- commits ----
+
+pub struct ObjCommit {
+    tree: String,
+    parents: Vec<String>,
+    author: String,
+    committer: String,
+    author_time: i64,
+    message: String,
+}
+
+pub fn obj_parse_commit(data: &[u8]) -> Result<ObjCommit, String> {
+    let text = util_bytes_str(&data[0..data.len()], 0, data.len());
+    let mut tree = String::from("");
+    let mut parents: Vec<String> = Vec::new();
+    let mut author = String::from("");
+    let mut committer = String::from("");
+    let mut author_time: i64 = 0;
+    let mut message = String::from("");
+    // Header lines until a blank line; continuation lines of
+    // multi-line headers (gpgsig) start with a space and are
+    // skipped.
+    let mut pos = 0;
+    let mut in_message = false;
+    while pos < text.len() {
+        let mut eol = pos;
+        while eol < text.len() && text[eol] != '\n' {
+            eol += 1;
+        }
+        let line = util_substr(&text, pos, eol);
+        if in_message {
+            message.push_str(&line);
+            message.push('\n');
+        } else if line.len() == 0 {
+            in_message = true;
+        } else if line.starts_with("tree ") {
+            tree = util_substr(&line, 5, line.len());
+        } else if line.starts_with("parent ") {
+            parents.push(util_substr(&line, 7, line.len()));
+        } else if line.starts_with("author ") {
+            author = util_substr(&line, 7, line.len());
+            author_time = obj_ident_time(&author);
+        } else if line.starts_with("committer ") {
+            committer = util_substr(&line, 10, line.len());
+        }
+        pos = eol + 1;
+    }
+    if tree.len() != 40 {
+        return Err(String::from("corrupt commit: missing tree"));
+    }
+    // The message loop re-adds '\n' per line; a final message
+    // without trailing newline gains one, matching how git
+    // displays it. Trailing blank lines are kept as-is.
+    return Ok(ObjCommit {
+        tree: tree,
+        parents: parents,
+        author: author,
+        committer: committer,
+        author_time: author_time,
+        message: message,
+    });
+}
+
+// Timestamp from an ident line "Name <email> 1700000000 +0000".
+pub fn obj_ident_time(ident: &str) -> i64 {
+    // Last two space-separated fields are time and zone.
+    let parts = ident.split(" ");
+    if parts.len() < 2 {
+        return 0;
+    }
+    return util_parse_i64(&parts[parts.len() - 2]);
+}
+
+// "Name <email>" part of an ident line.
+pub fn obj_ident_name_email(ident: &str) -> String {
+    let mut i = ident.len() - 1;
+    let mut spaces = 0;
+    while i >= 0 {
+        if ident[i] == ' ' {
+            spaces += 1;
+            if spaces == 2 {
+                return util_substr(ident, 0, i);
+            }
+        }
+        i -= 1;
+    }
+    return String::from(ident);
+}
+
+// Build commit object bytes.
+pub fn obj_commit_bytes(
+    tree: &str,
+    parents: &Vec<String>,
+    author_ident: &str,
+    committer_ident: &str,
+    message: &str,
+) -> Vec<u8> {
+    let mut text = format!("tree {}\n", tree);
+    let mut i = 0;
+    while i < parents.len() {
+        text.push_str(&format!("parent {}\n", parents[i]));
+        i += 1;
+    }
+    text.push_str(&format!("author {}\n", author_ident));
+    text.push_str(&format!("committer {}\n", committer_ident));
+    text.push('\n');
+    text.push_str(message);
+    if message.len() == 0 || message[message.len() - 1] != '\n' {
+        text.push('\n');
+    }
+    return util_str_bytes(&text);
+}
+
+// ---- trees ----
+
+// Parse one tree object's entries (names are single path
+// components here; sizes unknown, -1).
+pub fn obj_parse_tree(data: &[u8]) -> Result<ObjEntries, String> {
+    let mut entries = obj_entries_new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let mut sp = pos;
+        while sp < data.len() && data[sp] != 32 {
+            sp += 1;
+        }
+        if sp >= data.len() {
+            return Err(String::from("corrupt tree: missing mode separator"));
+        }
+        let mode_s = util_bytes_str(&data[0..data.len()], pos, sp);
+        let mode = util_parse_octal(&mode_s);
+        if mode < 0 {
+            return Err(String::from("corrupt tree: bad mode"));
+        }
+        let mut nul = sp + 1;
+        while nul < data.len() && data[nul] != 0 {
+            nul += 1;
+        }
+        if nul + 21 > data.len() {
+            return Err(String::from("corrupt tree: truncated entry"));
+        }
+        let name = util_bytes_str(&data[0..data.len()], sp + 1, nul);
+        let mut oid_bytes: Vec<u8> = Vec::new();
+        let mut j = 0;
+        while j < 20 {
+            oid_bytes.push(data[nul + 1 + j]);
+            j += 1;
+        }
+        let oid = util_hex_encode(&oid_bytes[0..oid_bytes.len()]);
+        obj_entries_push(&mut entries, name, mode, oid, -1);
+        pos = nul + 21;
+    }
+    return Ok(entries);
+}
+
+// Flatten a tree (recursively) into full-path file entries.
+// Gitlinks (mode 0160000) are included as entries; callers
+// decide what to do with them.
+pub fn obj_flatten_tree(
+    git_dir: &str,
+    tree_oid: &str,
+    prefix: &str,
+    out: &mut ObjEntries,
+) -> Result<(), String> {
+    let obj = obj_read(git_dir, tree_oid)?;
+    if obj.kind != "tree" {
+        return Err(format!("object {} is a {}, not a tree", tree_oid, obj.kind));
+    }
+    let entries = obj_parse_tree(&obj.data[0..obj.data.len()])?;
+    let mut i = 0;
+    while i < entries.paths.len() {
+        let full = if prefix.len() == 0 {
+            entries.paths[i].clone()
+        } else {
+            format!("{}/{}", prefix, entries.paths[i])
+        };
+        if entries.modes[i] == 16384 {
+            obj_flatten_tree(git_dir, &entries.oids[i], &full, &mut *out)?;
+        } else {
+            obj_entries_push(
+                out,
+                full,
+                entries.modes[i],
+                entries.oids[i].clone(),
+                -1,
+            );
+        }
+        i += 1;
+    }
+    return Ok(());
+}
+
+// The path component of `path` at `depth` (0-based), or "" when
+// the path has no component there. Also reports via the second
+// return value whether more components follow.
+fn obj_component(path: &str, depth: i32) -> (String, bool) {
+    let parts = util_split_path(path);
+    if depth >= parts.len() {
+        return (String::from(""), false);
+    }
+    return (parts[depth].clone(), depth + 1 < parts.len());
+}
+
+// Build (and optionally write) the tree for sorted entries in
+// rows [lo, hi) at path depth `depth`. Returns the tree oid.
+fn obj_build_tree_range(
+    git_dir: &str,
+    entries: &ObjEntries,
+    lo: i32,
+    hi: i32,
+    depth: i32,
+    write: bool,
+) -> Result<String, String> {
+    let mut body: Vec<u8> = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        let (name, has_more) = obj_component(&entries.paths[i], depth);
+        if !has_more {
+            let mode_s = util_format_octal(entries.modes[i]);
+            util_push_str_bytes(&mut body, &mode_s);
+            body.push(32u8);
+            util_push_str_bytes(&mut body, &name);
+            body.push(0u8);
+            let oid_bytes = util_hex_decode(&entries.oids[i])?;
+            util_push_bytes(&mut body, &oid_bytes[0..oid_bytes.len()]);
+            i += 1;
+        } else {
+            // Contiguous group sharing this directory component.
+            let mut j = i + 1;
+            while j < hi {
+                let (other, other_more) = obj_component(&entries.paths[j], depth);
+                if other != name || !other_more {
+                    break;
+                }
+                j += 1;
+            }
+            let sub_oid = obj_build_tree_range(git_dir, entries, i, j, depth + 1, write)?;
+            util_push_str_bytes(&mut body, "40000");
+            body.push(32u8);
+            util_push_str_bytes(&mut body, &name);
+            body.push(0u8);
+            let oid_bytes = util_hex_decode(&sub_oid)?;
+            util_push_bytes(&mut body, &oid_bytes[0..oid_bytes.len()]);
+            i = j;
+        }
+    }
+    if write {
+        return obj_write(git_dir, "tree", &body[0..body.len()]);
+    }
+    return Ok(obj_hash("tree", &body[0..body.len()]));
+}
+
+// Tree oid for a full entry list (entries must be sorted by
+// path; this sorts a copy of the ordering columns first via
+// the caller's list — pass a mutable list you own).
+pub fn obj_build_tree(
+    git_dir: &str,
+    entries: &mut ObjEntries,
+    write: bool,
+) -> Result<String, String> {
+    obj_entries_sort(&mut *entries);
+    let n = entries.paths.len();
+    return obj_build_tree_range(git_dir, &*entries, 0, n, 0, write);
+}
+
+// ---- tests ----
+
+#[test]
+fn obj_hash_known() {
+    let hello = util_str_bytes("hello world\n");
+    assert_eq!(
+        obj_hash("blob", &hello[0..hello.len()]),
+        "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"
+    );
+    let empty = util_str_bytes("");
+    assert_eq!(
+        obj_hash("blob", &empty[0..empty.len()]),
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    );
+    assert_eq!(
+        obj_hash("tree", &empty[0..empty.len()]),
+        "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    );
+}
+
+#[test]
+fn obj_tree_build_known() {
+    // hello.txt (blob above) + sub/a.txt (empty blob); the tree
+    // oid was computed independently with Python hashlib.
+    let mut entries = obj_entries_new();
+    obj_entries_push(
+        &mut entries,
+        String::from("sub/a.txt"),
+        33188,
+        String::from("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+        0,
+    );
+    obj_entries_push(
+        &mut entries,
+        String::from("hello.txt"),
+        33188,
+        String::from("3b18e512dba79e4c8300dd08aeb37f8e728b8dad"),
+        12,
+    );
+    match obj_build_tree("/nonexistent", &mut entries, false) {
+        Ok(oid) => {
+            assert_eq!(oid, "99c83bb93795d14184bcf998afa799838721a69c");
+        },
+        Err(e) => {
+            println!("tree build failed: {}", e);
+            assert!(false);
+        }
+    }
+}
+
+#[test]
+fn obj_commit_bytes_known() {
+    let parents: Vec<String> = Vec::new();
+    let bytes = obj_commit_bytes(
+        "99c83bb93795d14184bcf998afa799838721a69c",
+        &parents,
+        "A U Thor <a@example.com> 1700000000 +0000",
+        "A U Thor <a@example.com> 1700000000 +0000",
+        "initial commit",
+    );
+    assert_eq!(
+        obj_hash("commit", &bytes[0..bytes.len()]),
+        "17d40b147c687fd1c01436c246c92c7ff054bd09"
+    );
+    match obj_parse_commit(&bytes[0..bytes.len()]) {
+        Ok(c) => {
+            assert_eq!(c.tree.clone(), "99c83bb93795d14184bcf998afa799838721a69c");
+            assert_eq!(c.parents.len(), 0);
+            assert!(c.author_time == 1700000000i64);
+            assert_eq!(c.message.clone(), "initial commit\n");
+            assert_eq!(obj_ident_name_email(&c.author.clone()), "A U Thor <a@example.com>");
+        },
+        Err(_) => {
+            assert!(false);
+        }
+    }
+}
+
+#[test]
+fn obj_tree_parse_roundtrip() {
+    // Body of the known tree above, hex from Python.
+    let body = match util_hex_decode(
+        "3130303634342068656c6c6f2e747874003b18e512dba79e4c8300dd08aeb37f8e728b8dad3430303030207375620065a457425a679cbe9adf0d2741785d3ceabb44a7",
+    ) {
+        Ok(v) => v,
+        Err(_) => Vec::new(),
+    };
+    match obj_parse_tree(&body[0..body.len()]) {
+        Ok(entries) => {
+            assert_eq!(entries.paths.len(), 2);
+            assert_eq!(entries.paths[0], "hello.txt");
+            assert_eq!(entries.modes[0], 33188);
+            assert_eq!(entries.paths[1], "sub");
+            assert_eq!(entries.modes[1], 16384);
+            assert_eq!(entries.oids[1], "65a457425a679cbe9adf0d2741785d3ceabb44a7");
+        },
+        Err(_) => {
+            assert!(false);
+        }
+    }
+}

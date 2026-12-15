@@ -1,0 +1,157 @@
+// index — the git index file (`.git/index`, format v2).
+//
+// Entries carry zero stat data (Ferra has no stat builtin);
+// host git treats that as "racily clean" and re-hashes file
+// contents when it needs certainty, which is correct, just
+// slower. Extensions written by host git are skipped on read
+// and not written back. The SHA-1 trailer is verified on read
+// and written on save.
+
+fn index_be32(b: &[u8], off: i32) -> i64 {
+    return util_be32(&b[0..b.len()], off);
+}
+
+fn index_push_be32(out: &mut Vec<u8>, v: i64) {
+    util_push_be32(&mut *out, v);
+}
+
+// Read `.git/index`; a missing index is an empty entry list.
+pub fn index_read(git_dir: &str) -> Result<ObjEntries, String> {
+    let mut entries = obj_entries_new();
+    let path = format!("{}/index", git_dir);
+    let raw = match std::fs::read_bytes(&path) {
+        Ok(b) => b,
+        Err(_) => {
+            return Ok(obj_entries_new());
+        },
+    };
+    if raw.len() < 12 + 20 {
+        return Err(String::from("corrupt index: too short"));
+    }
+    if raw[0] != 68 || raw[1] != 73 || raw[2] != 82 || raw[3] != 67 {
+        return Err(String::from("corrupt index: bad signature"));
+    }
+    let version = index_be32(&raw[0..raw.len()], 4);
+    if version != 2i64 {
+        return Err(format!("unsupported index version {}", version));
+    }
+    // Verify trailer checksum.
+    let body_len = raw.len() - 20;
+    let mut body: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < body_len {
+        body.push(raw[i]);
+        i += 1;
+    }
+    let digest = sha1_digest(&body[0..body.len()]);
+    let mut j = 0;
+    while j < 20 {
+        if digest[j] != raw[body_len + j] {
+            return Err(String::from("corrupt index: checksum mismatch"));
+        }
+        j += 1;
+    }
+    let count = index_be32(&raw[0..raw.len()], 8) as i32;
+    let mut pos = 12;
+    let mut n = 0;
+    while n < count {
+        if pos + 62 > body_len {
+            return Err(String::from("corrupt index: truncated entry"));
+        }
+        let mode = index_be32(&raw[0..raw.len()], pos + 24) as i32;
+        let size = index_be32(&raw[0..raw.len()], pos + 36);
+        let mut oid_raw: Vec<u8> = Vec::new();
+        let mut k = 0;
+        while k < 20 {
+            oid_raw.push(raw[pos + 40 + k]);
+            k += 1;
+        }
+        let oid = util_hex_encode(&oid_raw[0..oid_raw.len()]);
+        let flags = (raw[pos + 60] as i32) * 256 + (raw[pos + 61] as i32);
+        let name_len = flags & 4095;
+        let name_start = pos + 62;
+        let mut name_end = name_start;
+        if name_len < 4095 {
+            name_end = name_start + name_len;
+        } else {
+            while name_end < body_len && raw[name_end] != 0 {
+                name_end += 1;
+            }
+        }
+        if name_end > body_len {
+            return Err(String::from("corrupt index: truncated name"));
+        }
+        let name = util_bytes_str(&raw[0..raw.len()], name_start, name_end);
+        obj_entries_push(&mut entries, name, mode, oid, size);
+        // Entry is padded with NULs to a multiple of 8 bytes.
+        let entry_len = 62 + (name_end - name_start);
+        let padded = ((entry_len + 8) / 8) * 8;
+        pos += padded;
+        n += 1;
+    }
+    obj_entries_sort(&mut entries);
+    return Ok(entries);
+}
+
+// Write `.git/index` from `entries` (a sorted copy is made;
+// the caller's list is untouched).
+pub fn index_write(git_dir: &str, src: &ObjEntries) -> Result<(), String> {
+    let mut entries = obj_entries_new();
+    let mut c = 0;
+    while c < src.paths.len() {
+        obj_entries_push(
+            &mut entries,
+            src.paths[c].clone(),
+            src.modes[c],
+            src.oids[c].clone(),
+            src.sizes[c],
+        );
+        c += 1;
+    }
+    obj_entries_sort(&mut entries);
+    let mut out: Vec<u8> = Vec::new();
+    util_push_str_bytes(&mut out, "DIRC");
+    index_push_be32(&mut out, 2i64);
+    index_push_be32(&mut out, entries.paths.len() as i64);
+    let mut i = 0;
+    while i < entries.paths.len() {
+        let start = out.len();
+        // ctime, mtime, dev, ino: zero (no stat in Ferra).
+        let mut z = 0;
+        while z < 6 {
+            index_push_be32(&mut out, 0i64);
+            z += 1;
+        }
+        index_push_be32(&mut out, entries.modes[i] as i64);
+        index_push_be32(&mut out, 0i64); // uid
+        index_push_be32(&mut out, 0i64); // gid
+        let mut size = entries.sizes[i];
+        if size < 0i64 {
+            size = 0i64;
+        }
+        index_push_be32(&mut out, size & 4294967295i64);
+        let oid_raw = util_hex_decode(&entries.oids[i])?;
+        util_push_bytes(&mut out, &oid_raw[0..oid_raw.len()]);
+        let mut name_len = entries.paths[i].len();
+        if name_len > 4095 {
+            name_len = 4095;
+        }
+        out.push(((name_len >> 8) & 255) as u8);
+        out.push((name_len & 255) as u8);
+        util_push_str_bytes(&mut out, &entries.paths[i]);
+        // Pad with 1-8 NUL bytes to a multiple of 8.
+        let entry_len = out.len() - start;
+        let padded = ((entry_len + 8) / 8) * 8;
+        let mut p = entry_len;
+        while p < padded {
+            out.push(0u8);
+            p += 1;
+        }
+        i += 1;
+    }
+    let digest = sha1_digest(&out[0..out.len()]);
+    util_push_bytes(&mut out, &digest[0..digest.len()]);
+    let path = format!("{}/index", git_dir);
+    std::fs::write_bytes(&path, &out[0..out.len()])?;
+    return Ok(());
+}

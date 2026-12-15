@@ -1,0 +1,7 @@
+// ferra-git — command-line entry point. All logic lives in
+// the `git` library package (src/cli.fer).
+fn main() {
+    let args = std::env::args();
+    let code = git::cli::cli_main(&args);
+    let _ = std::process::exit(code);
+}

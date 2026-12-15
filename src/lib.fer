@@ -1,0 +1,21 @@
+// git — a pure-Ferra git client package.
+//
+// Modules: util (bytes/paths), sha1, zlib (inflate + stored
+// deflate), object (loose object store, trees, commits), pack
+// (packfile read/explode/build), index (.git/index v2), repo
+// (discovery, refs, config, worktree scan, checkout), remote
+// (smart-HTTP clone/fetch/push), cli (the ferra-git commands).
+mod util;
+mod sha1;
+mod zlib;
+mod object;
+mod pack;
+mod index;
+mod repo;
+mod remote;
+mod cli;
+//
+// Ferra 4.9 codegen note: passing `&struct.string_field` as an
+// argument produces a garbage/empty &str, so call sites pass
+// `&struct.string_field.clone()` instead (verified with a
+// minimal repro). `&field[index]` and `&field[0..len]` are fine.

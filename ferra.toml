@@ -1,0 +1,18 @@
+[package]
+name = "git"
+version = "0.1.0"
+edition = "1"
+
+[features]
+default = []
+https = ["dep:tls", "dep:dns"]
+
+[dependencies]
+tls = { path = "../../ferra-lang/packages/tls", optional = true }
+dns = { path = "../../ferra-lang/packages/dns", optional = true }
+
+[lib]
+
+[[bin]]
+name = "ferra-git"
+path = "src/main.fer"
